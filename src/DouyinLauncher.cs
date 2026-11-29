@@ -159,13 +159,176 @@ class ChildProcessJob : IDisposable
     }
 }
 
+/// <summary>
+/// 轻量本地 PAC HTTP 服务：仅将 www.douyin.com 路由到本机 mitmproxy，
+/// 其余所有域名全部返回 DIRECT，避免干扰 Chrome、ProxiFyre 及其他软件的网络。
+/// </summary>
+class PacHttpServer : IDisposable
+{
+    readonly int port;
+    readonly byte[] pacBytes;
+    readonly byte[] headerBytes;
+    TcpListener listener;
+    Thread acceptThread;
+    volatile bool stopped;
+    int hitCount;
+
+    public int Port { get { return port; } }
+    public int HitCount { get { return Interlocked.CompareExchange(ref hitCount, 0, 0); } }
+
+    public PacHttpServer(int listenPort, int mitmPort)
+    {
+        port = listenPort;
+        string pacScript =
+            "function FindProxyForURL(url, host) {\r\n" +
+            "  var h = (host || \"\").toLowerCase();\r\n" +
+            "  if (h === \"www.douyin.com\") {\r\n" +
+            "    return \"PROXY 127.0.0.1:" + mitmPort + "; DIRECT\";\r\n" +
+            "  }\r\n" +
+            "  return \"DIRECT\";\r\n" +
+            "}\r\n";
+        pacBytes = Encoding.UTF8.GetBytes(pacScript);
+        string header =
+            "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: application/x-ns-proxy-autoconfig; charset=utf-8\r\n" +
+            "Content-Length: " + pacBytes.Length + "\r\n" +
+            "Cache-Control: no-store, no-cache, must-revalidate\r\n" +
+            "Pragma: no-cache\r\n" +
+            "Expires: 0\r\n" +
+            "Connection: close\r\n\r\n";
+        headerBytes = Encoding.ASCII.GetBytes(header);
+    }
+
+    public void Start()
+    {
+        listener = new TcpListener(IPAddress.Loopback, port);
+        listener.Start(32);
+        acceptThread = new Thread(AcceptLoop);
+        acceptThread.IsBackground = true;
+        acceptThread.Start();
+    }
+
+    void AcceptLoop()
+    {
+        while (!stopped)
+        {
+            TcpClient client = null;
+            try
+            {
+                client = listener.AcceptTcpClient();
+            }
+            catch
+            {
+                if (stopped) break;
+                continue;
+            }
+            ThreadPool.QueueUserWorkItem(HandleClient, client);
+        }
+    }
+
+    void HandleClient(object state)
+    {
+        TcpClient client = state as TcpClient;
+        if (client == null) return;
+        try
+        {
+            using (client)
+            {
+                client.ReceiveTimeout = 3000;
+                client.SendTimeout = 3000;
+                using (NetworkStream stream = client.GetStream())
+                {
+                    byte[] buf = new byte[2048];
+                    int total = 0;
+                    string headText = "";
+                    while (total < buf.Length)
+                    {
+                        int n = stream.Read(buf, total, buf.Length - total);
+                        if (n <= 0) break;
+                        total += n;
+                        headText = Encoding.ASCII.GetString(buf, 0, total);
+                        if (headText.IndexOf("\r\n\r\n", StringComparison.Ordinal) >= 0) break;
+                    }
+                    bool isHead = headText.StartsWith("HEAD ", StringComparison.OrdinalIgnoreCase);
+                    Interlocked.Increment(ref hitCount);
+                    stream.Write(headerBytes, 0, headerBytes.Length);
+                    if (!isHead)
+                        stream.Write(pacBytes, 0, pacBytes.Length);
+                    stream.Flush();
+                }
+            }
+        }
+        catch { }
+    }
+
+    public void Dispose()
+    {
+        stopped = true;
+        try
+        {
+            if (listener != null) listener.Stop();
+        }
+        catch { }
+        listener = null;
+    }
+}
+
 class DouyinLauncher
 {
-    [DllImport("wininet.dll", SetLastError = true)]
+    [DllImport("wininet.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool InternetSetOption(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength);
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct WIN32_FILETIME
+    {
+        public uint dwLowDateTime;
+        public uint dwHighDateTime;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    struct INTERNET_PER_CONNECTION_OPTION_VALUE
+    {
+        [FieldOffset(0)] public uint dwValue;
+        [FieldOffset(0)] public IntPtr pszValue;
+        [FieldOffset(0)] public WIN32_FILETIME ftValue;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct INTERNET_PER_CONNECTION_OPTION
+    {
+        public uint dwOption;
+        public INTERNET_PER_CONNECTION_OPTION_VALUE Value;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct INTERNET_PER_CONNECTION_OPTION_LIST
+    {
+        public int dwSize;
+        public IntPtr pszConnection;
+        public int dwOptionCount;
+        public int dwOptionError;
+        public IntPtr pOptions;
+    }
+
+    const int INTERNET_OPTION_REFRESH = 37;
+    const int INTERNET_OPTION_SETTINGS_CHANGED = 39;
+    const int INTERNET_OPTION_PER_CONNECTION_OPTION = 75;
+    const uint INTERNET_PER_CONN_FLAGS = 1;
+    const uint INTERNET_PER_CONN_AUTOCONFIG_URL = 4;
+    const uint PROXY_TYPE_DIRECT = 0x00000001;
+    const uint PROXY_TYPE_AUTO_PROXY_URL = 0x00000004;
+
     [DllImport("user32.dll")]
-    static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    static extern bool IsHungAppWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    static extern bool SetForegroundWindow(IntPtr hWnd);
 
     [DllImport("user32.dll")]
     static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
@@ -204,11 +367,17 @@ class DouyinLauncher
     static string ConfigPath;
 
     static int ListenPort = PREFERRED_PORT;
+    static int PacPort = 0;
+    static bool UsePacMode = false;
+    static string AppliedPacUrl = null;
     static bool HasOrigProxySnapshot = false;
     static int OrigProxyEnable = 0;
     static string OrigProxyServer = null;
+    static bool HasOrigAutoConfigURL = false;
+    static string OrigAutoConfigURL = null;
     static bool ProxyApplied = false;
 
+    static PacHttpServer PacServer = null;
     static Process MitmProcess = null;
     static ChildProcessJob ProcessJob = null;
     static int CleanupDone = 0;
@@ -320,10 +489,11 @@ class DouyinLauncher
     }
 
     // ---------- 端口探测 ----------
-    static int PickAvailablePort(int startPort, int endPort)
+    static int PickAvailablePort(int startPort, int endPort, int excludePort)
     {
         for (int port = startPort; port <= endPort; port++)
         {
+            if (port == excludePort) continue;
             TcpListener listener = null;
             try
             {
@@ -337,7 +507,7 @@ class DouyinLauncher
                 if (listener != null) { try { listener.Stop(); } catch { } }
             }
         }
-        return startPort;
+        return -1;
     }
 
     static bool IsTcpPortOpen(string host, int port, int timeoutMs)
@@ -368,6 +538,25 @@ class DouyinLauncher
     }
 
     // ---------- 系统代理现场保存、上游检测与还原 ----------
+    static bool IsOurPacUrl(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return false;
+        string u = url.Trim();
+        const string prefix = "http://127.0.0.1:";
+        if (!u.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            return false;
+        int slash = u.IndexOf('/', prefix.Length);
+        if (slash <= prefix.Length) return false;
+        string portStr = u.Substring(prefix.Length, slash - prefix.Length);
+        int port;
+        if (!int.TryParse(portStr, out port)) return false;
+        string path = u.Substring(slash);
+        if (path.IndexOf("/douyin", StringComparison.OrdinalIgnoreCase) != 0 ||
+            path.IndexOf(".pac", StringComparison.OrdinalIgnoreCase) < 0)
+            return false;
+        return port >= PREFERRED_PORT && port <= MAX_PORT;
+    }
+
     static void SnapshotOriginalProxy()
     {
         try
@@ -385,6 +574,24 @@ class DouyinLauncher
                 if (OrigProxyEnable == 0 && string.Equals(OrigProxyServer, "127.0.0.1:8080", StringComparison.OrdinalIgnoreCase))
                 {
                     OrigProxyServer = "";
+                }
+
+                string ac = k.GetValue("AutoConfigURL") as string;
+                if (IsOurPacUrl(ac))
+                {
+                    // 上次异常残留的本程序 PAC，不视为用户原有配置，本次退出时会自动清干净。
+                    HasOrigAutoConfigURL = false;
+                    OrigAutoConfigURL = null;
+                }
+                else if (!string.IsNullOrWhiteSpace(ac))
+                {
+                    HasOrigAutoConfigURL = true;
+                    OrigAutoConfigURL = ac;
+                }
+                else
+                {
+                    HasOrigAutoConfigURL = false;
+                    OrigAutoConfigURL = null;
                 }
 
                 HasOrigProxySnapshot = true;
@@ -467,8 +674,78 @@ class DouyinLauncher
 
     static void RefreshSystemProxy()
     {
-        InternetSetOption(IntPtr.Zero, 39, IntPtr.Zero, 0);
-        InternetSetOption(IntPtr.Zero, 37, IntPtr.Zero, 0);
+        InternetSetOption(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
+        InternetSetOption(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
+    }
+
+    static bool SetWinInetPac(string pacUrl)
+    {
+        IntPtr urlPtr = IntPtr.Zero;
+        IntPtr optsPtr = IntPtr.Zero;
+        IntPtr listPtr = IntPtr.Zero;
+        try
+        {
+            bool enable = !string.IsNullOrEmpty(pacUrl);
+            INTERNET_PER_CONNECTION_OPTION[] options = new INTERNET_PER_CONNECTION_OPTION[2];
+            options[0].dwOption = INTERNET_PER_CONN_FLAGS;
+            options[0].Value.dwValue = enable
+                ? (PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_PROXY_URL)
+                : PROXY_TYPE_DIRECT;
+
+            urlPtr = Marshal.StringToHGlobalUni(enable ? pacUrl : "");
+            options[1].dwOption = INTERNET_PER_CONN_AUTOCONFIG_URL;
+            options[1].Value.pszValue = urlPtr;
+
+            int optSize = Marshal.SizeOf(typeof(INTERNET_PER_CONNECTION_OPTION));
+            optsPtr = Marshal.AllocHGlobal(optSize * options.Length);
+            for (int i = 0; i < options.Length; i++)
+            {
+                IntPtr dst = new IntPtr(optsPtr.ToInt64() + i * optSize);
+                Marshal.StructureToPtr(options[i], dst, false);
+            }
+
+            INTERNET_PER_CONNECTION_OPTION_LIST list = new INTERNET_PER_CONNECTION_OPTION_LIST();
+            list.dwSize = Marshal.SizeOf(typeof(INTERNET_PER_CONNECTION_OPTION_LIST));
+            list.pszConnection = IntPtr.Zero;
+            list.dwOptionCount = options.Length;
+            list.dwOptionError = 0;
+            list.pOptions = optsPtr;
+
+            listPtr = Marshal.AllocHGlobal(list.dwSize);
+            Marshal.StructureToPtr(list, listPtr, false);
+
+            return InternetSetOption(IntPtr.Zero, INTERNET_OPTION_PER_CONNECTION_OPTION, listPtr, list.dwSize);
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            if (listPtr != IntPtr.Zero) Marshal.FreeHGlobal(listPtr);
+            if (optsPtr != IntPtr.Zero) Marshal.FreeHGlobal(optsPtr);
+            if (urlPtr != IntPtr.Zero) Marshal.FreeHGlobal(urlPtr);
+        }
+    }
+
+    static void ApplyPacProxy(string pacUrl)
+    {
+        bool ok = SetWinInetPac(pacUrl);
+        using (RegistryKey k = Registry.CurrentUser.OpenSubKey(REG, true))
+        {
+            if (k != null)
+            {
+                // 保持 ProxyEnable=0，不接管全局流量，仅通过 AutoConfigURL 精准分流 www.douyin.com。
+                if (!ok)
+                {
+                    k.SetValue("ProxyEnable", 0, RegistryValueKind.DWord);
+                    k.SetValue("AutoConfigURL", pacUrl, RegistryValueKind.String);
+                }
+            }
+        }
+        AppliedPacUrl = pacUrl;
+        ProxyApplied = true;
+        RefreshSystemProxy();
     }
 
     static void ApplyProxy(int port)
@@ -488,6 +765,47 @@ class DouyinLauncher
         if (!ProxyApplied) return;
         try
         {
+            if (UsePacMode)
+            {
+                string currentPac = null;
+                int currentEnable = 0;
+                using (RegistryKey rk = Registry.CurrentUser.OpenSubKey(REG, false))
+                {
+                    if (rk != null)
+                    {
+                        currentPac = rk.GetValue("AutoConfigURL") as string;
+                        object en = rk.GetValue("ProxyEnable");
+                        if (en is int) currentEnable = (int)en;
+                        else if (en != null) int.TryParse(en.ToString(), out currentEnable);
+                    }
+                }
+
+                // 仅当 AutoConfigURL 仍是我们写入的地址时才还原，避免覆盖用户中途手动修改的代理。
+                bool isStillOurs = string.Equals(currentPac, AppliedPacUrl, StringComparison.OrdinalIgnoreCase)
+                    || IsOurPacUrl(currentPac);
+                if (isStillOurs)
+                {
+                    if (currentEnable == 0)
+                    {
+                        SetWinInetPac(null);
+                    }
+                    using (RegistryKey k = Registry.CurrentUser.OpenSubKey(REG, true))
+                    {
+                        if (k != null)
+                        {
+                            try { k.DeleteValue("AutoConfigURL", false); } catch { }
+                            // 确保原有未启用的 ProxyServer 记录不被清空
+                            if (OrigProxyServer != null && k.GetValue("ProxyServer") == null)
+                                k.SetValue("ProxyServer", OrigProxyServer, RegistryValueKind.String);
+                        }
+                    }
+                    RefreshSystemProxy();
+                }
+                AppliedPacUrl = null;
+                ProxyApplied = false;
+                return;
+            }
+
             using (RegistryKey k = Registry.CurrentUser.OpenSubKey(REG, true))
             {
                 if (k == null) return;
@@ -496,6 +814,10 @@ class DouyinLauncher
                     k.SetValue("ProxyEnable", OrigProxyEnable, RegistryValueKind.DWord);
                     if (OrigProxyServer != null)
                         k.SetValue("ProxyServer", OrigProxyServer, RegistryValueKind.String);
+                    if (HasOrigAutoConfigURL && OrigAutoConfigURL != null)
+                        k.SetValue("AutoConfigURL", OrigAutoConfigURL, RegistryValueKind.String);
+                    else
+                        try { k.DeleteValue("AutoConfigURL", false); } catch { }
                 }
                 else
                 {
@@ -591,10 +913,24 @@ class DouyinLauncher
         catch { }
     }
 
+    static void StopPacServer()
+    {
+        try
+        {
+            if (PacServer != null)
+            {
+                PacServer.Dispose();
+                PacServer = null;
+            }
+        }
+        catch { }
+    }
+
     static void Cleanup()
     {
         if (Interlocked.Exchange(ref CleanupDone, 1) != 0) return;
         RestoreProxy();
+        StopPacServer();
         KillMitm();
     }
 
@@ -625,6 +961,8 @@ class DouyinLauncher
             uint pid;
             GetWindowThreadProcessId(h, out pid);
             if (!pids.Contains(pid)) return true;
+            // 仅切前台真正可见且未卡死的主窗口；忽略后台隐藏的 Electron 窗口。
+            if (!IsWindowVisible(h) || IsHungAppWindow(h)) return true;
             RECT r;
             if (!GetWindowRect(h, out r)) return true;
             long area = (long)(r.Right - r.Left) * (r.Bottom - r.Top);
@@ -633,8 +971,10 @@ class DouyinLauncher
             return true;
         }, IntPtr.Zero);
         if (best == IntPtr.Zero) return false;
-        ShowWindow(best, 9);
-        ShowWindow(best, 5);
+        // 必须用 ShowWindowAsync，避免目标窗口卡死时同步阻塞启动器。
+        ShowWindowAsync(best, 9);
+        ShowWindowAsync(best, 5);
+        SetForegroundWindow(best);
         return true;
     }
 
@@ -759,13 +1099,34 @@ class DouyinLauncher
                 // 先安全清理上次可能残留的旧 mitm.pid（会校验进程归属，绝不误杀）。
                 CleanupStalePidFile();
 
-                // 保存启动前的系统代理现场，并检测是否需要串联上游代理（如 Clash 7897）。
+                // 保存启动前的系统代理现场，并决定使用轻量 PAC 分流模式还是上游代理串联模式。
                 SnapshotOriginalProxy();
-                ListenPort = PickAvailablePort(PREFERRED_PORT, MAX_PORT);
+                ListenPort = PickAvailablePort(PREFERRED_PORT, MAX_PORT, -1);
+                if (ListenPort < 0) ListenPort = PREFERRED_PORT;
                 string upstream = DetectUpstreamProxy(ListenPort);
 
+                // 当系统原本未开启全局手动代理且无第三方 PAC（例如直连 / ProxiFyre / TUN 模式）时，
+                // 自动启用轻量 PAC 精准分流：仅将 www.douyin.com 送入本机过滤，其他软件和浏览器流量 100% DIRECT 零干扰。
+                UsePacMode = (OrigProxyEnable == 0 && !HasOrigAutoConfigURL);
+                string pacUrl = null;
+                if (UsePacMode)
+                {
+                    PacPort = PickAvailablePort(ListenPort + 1, MAX_PORT, ListenPort);
+                    if (PacPort < 0) PacPort = PickAvailablePort(PREFERRED_PORT, MAX_PORT, ListenPort);
+                    if (PacPort < 0)
+                    {
+                        UsePacMode = false;
+                    }
+                    else
+                    {
+                        pacUrl = "http://127.0.0.1:" + PacPort + "/douyin-" + DateTime.UtcNow.Ticks + ".pac";
+                    }
+                }
+
                 Console.WriteLine("本地监听: 127.0.0.1:" + ListenPort + "（仅解密 www.douyin.com）");
-                if (!string.IsNullOrEmpty(upstream))
+                if (UsePacMode)
+                    Console.WriteLine("代理模式: 轻量 PAC 精准分流（仅 www.douyin.com 经过过滤，Chrome/外网零干扰）");
+                else if (!string.IsNullOrEmpty(upstream))
                     Console.WriteLine("上游代理: " + upstream + "（已自动串联，保持原代理不断）");
 
                 AdBlockStatistics statistics = new AdBlockStatistics(Path.Combine(RootDir, "filter.log"));
@@ -776,7 +1137,7 @@ class DouyinLauncher
                 args.Append(MitmArgsPrefix);
                 args.Append("--listen-host 127.0.0.1 --listen-port ");
                 args.Append(ListenPort);
-                if (!string.IsNullOrEmpty(upstream))
+                if (!UsePacMode && !string.IsNullOrEmpty(upstream))
                 {
                     args.Append(" --mode upstream:");
                     args.Append(upstream);
@@ -827,11 +1188,26 @@ class DouyinLauncher
                     Console.ReadKey();
                     return;
                 }
+
+                if (UsePacMode)
+                {
+                    PacServer = new PacHttpServer(PacPort, ListenPort);
+                    PacServer.Start();
+                }
                 Console.WriteLine("完成");
 
-                Console.Write("[2/3] 设置系统代理 ... ");
-                ApplyProxy(ListenPort);
-                Console.WriteLine("完成");
+                if (UsePacMode)
+                {
+                    Console.Write("[2/3] 设置精准 PAC 分流 ... ");
+                    ApplyPacProxy(pacUrl);
+                    Console.WriteLine("完成");
+                }
+                else
+                {
+                    Console.Write("[2/3] 设置系统代理 ... ");
+                    ApplyProxy(ListenPort);
+                    Console.WriteLine("完成");
+                }
 
                 Console.Write("[3/3] 启动抖音 ... ");
                 if (Running("douyin"))
@@ -840,8 +1216,12 @@ class DouyinLauncher
                     else
                     {
                         Console.Write("残留在托盘，重启中 ... ");
-                        foreach (Process p in Process.GetProcessesByName("douyin"))
-                        { try { p.Kill(); } catch { } }
+                        string[] residualNames = { "douyin", "douyin_tray", "douyin_widget" };
+                        foreach (string procName in residualNames)
+                        {
+                            foreach (Process p in Process.GetProcessesByName(procName))
+                            { try { p.Kill(); } catch { } }
+                        }
                         Thread.Sleep(2500);
                         Process.Start("explorer.exe", "\"" + DouyinExe + "\"");
                         Console.WriteLine("完成");

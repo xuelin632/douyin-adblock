@@ -20,7 +20,7 @@ def archive(folder, destination):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--python-dir', type=Path, default=Path(sys.prefix))
-    parser.add_argument('--version', default='1.1.0')
+    parser.add_argument('--version', default='1.2.0')
     parser.add_argument('--output', type=Path, default=ROOT / 'dist')
     args = parser.parse_args()
     runtime = args.python_dir.resolve()
